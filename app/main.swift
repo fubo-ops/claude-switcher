@@ -75,6 +75,11 @@ final class VM: ObservableObject {
     @Published var lastCheckAt: Date?
     @Published var matched = 0
 
+    /// 账号列表（UI 容量 4；实际可用存档仍由 core 的 A/B 决定）
+    @Published var accounts: [Account] = []
+    @Published var accountAliases: [String: String] = (UserDefaults.standard.dictionary(forKey: "accountAliases") as? [String: String]) ?? [:]
+    let slotCapacity = 4
+
     let core = NSHomeDirectory() + "/.local/bin/claude-switch.sh"
 
     private var ticker: Timer?
@@ -376,6 +381,7 @@ final class VM: ObservableObject {
             }
             phase = targetPhase
         }
+        reloadAccounts()
     }
 
     // MARK: 一键修复 / 切换账号
@@ -394,6 +400,40 @@ final class VM: ObservableObject {
             self.refresh(animated: true)
         }
     }
+
+    // MARK: 账号列表
+
+    var filledSlots: Int { accounts.count }
+
+    func reloadAccounts() {
+        let cur = current
+        let aliases = accountAliases
+        DispatchQueue.global(qos: .utility).async {
+            let list = AccountStore.load(current: cur, aliases: aliases)
+            VM.log("accounts loaded: " + list.map { "\($0.slot)/\($0.displayName)/logged=\($0.isLoggedIn)/reg=\($0.regDays.map(String.init) ?? "-")/local=\($0.localDays.map(String.init) ?? "-")" }.joined(separator: " | "))
+            DispatchQueue.main.async { self.accounts = list }
+        }
+    }
+
+    func renameAccount(_ slot: String, to name: String) {
+        var d = accountAliases
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { d.removeValue(forKey: slot) } else { d[slot] = trimmed }
+        accountAliases = d
+        UserDefaults.standard.set(d, forKey: "accountAliases")
+        reloadAccounts()
+    }
+
+    /// 只能移除「非当前」的存档；当前账号需先切走（与设计稿一致）
+    func removeArchive(_ account: Account) {
+        guard !account.isCurrent else { return }
+        let dir = AccountStore.accountsDir + "/" + account.slot
+        try? FileManager.default.removeItem(atPath: dir)
+        VM.log("remove archive slot=\(account.slot)")
+        reloadAccounts()
+    }
+
+    static let addAccountNotice = "当前 core 只支持 A/B 两个存档。添加第 3 个账号需要扩展 claude-switch.sh 与 accounts/ 结构，暂未支持。"
 
     func switchTo(_ target: String) {
         guard phase == .ready || phase == .done, !running else { return }
@@ -415,6 +455,7 @@ final class VM: ObservableObject {
             self.current = target
             if target == "B" { self.hasB = true }
             self.phase = .done
+            self.reloadAccounts()
             self.banner = out.hasPrefix("INFO:") ? "当前已是账号 \(target)" : "已切换到账号 \(target)"
             self.note = firstB && !out.hasPrefix("INFO:") ? "B 号首次使用：请在打开的 Claude 里登录 B 账号，登录一次即可。" : ""
             VM.log("switch done target=\(target) 用时会话结束")
@@ -449,10 +490,187 @@ enum WindowBridge {
     }
 }
 
+// MARK: - 账号数据（只读本机文件，不触碰 core）
+
+struct Account: Identifiable {
+    let id: String
+    let slot: String
+    var name: String
+    var email: String?
+    var billing: String?
+    var uuid: String?
+    var registeredAt: Date?
+    var localSince: Date?
+    var sizeBytes: Int64?
+    var updatedAt: Date?
+    var sessionUntil: Date?
+    var lastSwitch: Date?
+    var isCurrent: Bool
+    var isLoggedIn: Bool
+    var alias: String?
+
+    var uuidShort: String? { uuid.map { String($0.prefix(8)) } }
+    var displayName: String {
+        if let a = alias, !a.trimmingCharacters(in: .whitespaces).isEmpty { return a }
+        return name
+    }
+    var regDays: Int? { registeredAt.map { max(0, Calendar.current.dateComponents([.day], from: $0, to: Date()).day ?? 0) } }
+    var localDays: Int? { localSince.map { max(0, Calendar.current.dateComponents([.day], from: $0, to: Date()).day ?? 0) } }
+}
+
+enum AccountStore {
+    static let home = NSHomeDirectory()
+    static let base = home + "/.claude-switcher"
+    static let accountsDir = base + "/accounts"
+    static let logPath = home + "/Library/Logs/claude-switch.log"
+
+    /// 当前只支持 A/B 两个存档；UI 按 4 槽位展示（新增账号需扩展 core）
+    static let slots = ["A", "B"]
+
+    static func readOAuth() -> [String: Any]? {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: home + "/.claude.json")),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return root["oauthAccount"] as? [String: Any]
+    }
+
+    static func readJSON(_ path: String) -> [String: Any]? {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return obj
+    }
+
+    static func run(_ tool: String, _ args: [String]) -> String? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: tool)
+        p.arguments = args
+        let out = Pipe(), err = Pipe()
+        p.standardOutput = out
+        p.standardError = err
+        guard (try? p.run()) != nil else { return nil }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func dirSize(_ path: String) -> Int64? {
+        guard let s = run("/usr/bin/du", ["-sk", path]),
+              let kb = s.split(separator: "\t").first.flatMap({ Int64($0.trimmingCharacters(in: .whitespaces)) }) else { return nil }
+        return kb * 1024
+    }
+
+    static func chromiumDate(_ micros: Double) -> Date? {
+        guard micros > 0 else { return nil }
+        return Date(timeIntervalSince1970: micros / 1_000_000 - 11_644_473_600)
+    }
+
+    /// 会话 cookie 信息：是否已建立、最晚过期、最早创建（Chromium cookies sqlite）
+    static func sessionInfo(_ dir: String) -> (loggedIn: Bool, until: Date?, created: Date?) {
+        let db = dir + "/Cookies"
+        guard FileManager.default.fileExists(atPath: db) else { return (false, nil, nil) }
+        guard let s = run("/usr/bin/sqlite3", [db, "select (select count(*) from cookies where name like 'sessionKey%'), (select coalesce(max(expires_utc),0) from cookies where name like 'sessionKey%'), (select coalesce(min(creation_utc),0) from cookies);"]),
+              let line = s.split(separator: "\n").first else { return (false, nil, nil) }
+        let parts = line.split(separator: "|")
+        let count = parts.first.flatMap { Int($0) } ?? 0
+        let maxExp = parts.count > 1 ? (Double(parts[1]) ?? 0) : 0
+        let minCreated = parts.count > 2 ? (Double(parts[2]) ?? 0) : 0
+        return (count > 0, chromiumDate(maxExp), chromiumDate(minCreated))
+    }
+
+    static func lastSwitch(slot: String) -> Date? {
+        guard let text = try? String(contentsOfFile: logPath, encoding: .utf8) else { return nil }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        var latest: Date?
+        for line in text.split(separator: "\n") where line.contains("已切换到账号\(slot)") {
+            let ts = String(line.prefix(19))
+            if let d = f.date(from: ts) { latest = d }
+        }
+        return latest
+    }
+
+    static func isoDate(_ s: String?) -> Date? {
+        guard let s = s, !s.isEmpty else { return nil }
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = f.date(from: s) { return d }
+        let f2 = ISO8601DateFormatter()
+        f2.formatOptions = [.withInternetDateTime]
+        return f2.date(from: s)
+    }
+
+    static func billingLabel(_ raw: String?) -> String? {
+        guard let raw = raw, !raw.isEmpty else { return nil }
+        switch raw {
+        case "apple_subscription": return "Apple 订阅"
+        case "stripe_subscription": return "订阅"
+        default: return raw
+        }
+    }
+
+    static func load(current: String, aliases: [String: String]) -> [Account] {
+        let oauth = readOAuth()
+        let oauthUuid = oauth?["accountUuid"] as? String
+        let oauthName = (oauth?["displayName"] as? String) ?? (oauth?["fullName"] as? String)
+        let oauthEmail = oauth?["emailAddress"] as? String
+        let oauthCreated = isoDate(oauth?["accountCreatedAt"] as? String)
+        let oauthBilling = billingLabel(oauth?["billingType"] as? String)
+
+        var list: [Account] = []
+        for slot in slots {
+            let dir = accountsDir + "/" + slot
+            guard FileManager.default.fileExists(atPath: dir) else { continue }
+            let cfg = readJSON(dir + "/config.json")
+            let uuid = cfg?["lastKnownAccountUuid"] as? String
+            var localSince: Date?
+            if let ms = cfg?["first_launch_at"] as? Double { localSince = Date(timeIntervalSince1970: ms / 1000) }
+            else if let n = cfg?["first_launch_at"] as? Int { localSince = Date(timeIntervalSince1970: Double(n) / 1000) }
+            let session = sessionInfo(dir)
+            let attrs = try? FileManager.default.attributesOfItem(atPath: dir)
+            let updated = attrs?[.modificationDate] as? Date
+            let size = dirSize(dir)
+
+            // 登录判据：确实建立了 OAuth 会话（tokenCacheV2），或该存档 UUID 与本机 Claude Code 登录账号一致；
+            // 只有游客/登录页 cookie 的新快照不算已登录。
+            let hasOAuth = (cfg?["oauth:tokenCacheV2"] as? String).map { !$0.isEmpty } ?? false
+            let identityMatch = (uuid != nil && uuid == oauthUuid)
+            let loggedIn = identityMatch || hasOAuth
+            localSince = [localSince, session.created].compactMap { $0 }.min()
+
+            var name = "未登录"
+            var email: String?
+            var billing: String?
+            var registeredAt: Date?
+            if identityMatch {
+                name = oauthName ?? "Claude 账号"
+                email = oauthEmail
+                billing = oauthBilling
+                registeredAt = oauthCreated
+            } else if loggedIn {
+                name = "身份待确认"
+            }
+
+            list.append(Account(id: slot, slot: slot, name: name, email: email, billing: billing,
+                                uuid: uuid, registeredAt: registeredAt, localSince: localSince,
+                                sizeBytes: size, updatedAt: updated, sessionUntil: session.until,
+                                lastSwitch: lastSwitch(slot: slot),
+                                isCurrent: slot == current, isLoggedIn: loggedIn,
+                                alias: aliases[slot]))
+        }
+        return list
+    }
+}
+
 // MARK: - 视图
 
 struct ContentView: View {
     @ObservedObject var vm: VM
+
+    @State private var showChecks = false
+    @State private var showAddNotice = false
+    @State private var confirmRemove: Account?
+    @State private var renameTarget: Account?
+    @State private var renameText = ""
 
     var body: some View {
         ZStack {
@@ -461,12 +679,11 @@ struct ContentView: View {
             VStack(spacing: 14) {
                 header
                 if vm.busy { scanBar.transition(.opacity) }
-                checksCard
-                if vm.phase == .ready || vm.phase == .switching || vm.phase == .done {
-                    accountCard.transition(.opacity.combined(with: .move(edge: .bottom)))
-                } else if vm.phase == .failed || vm.phase == .fixing {
+                auditSection
+                if vm.phase == .failed || vm.phase == .fixing {
                     retryCard.transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
+                accountSection
                 Spacer(minLength: 0)
                 footer
             }
@@ -597,61 +814,395 @@ struct ContentView: View {
         .animation(.easeOut(duration: 0.25), value: s)
     }
 
-    var accountCard: some View {
-        VStack(spacing: 12) {
-            if vm.phase == .switching {
-                HStack(spacing: 8) {
-                    ProgressView().scaleEffect(0.7)
-                    Text("\(vm.banner) 已用 \(vm.fmt(vm.elapsed))")
-                        .font(.callout).foregroundColor(.white.opacity(0.85))
-                        .contentTransition(.numericText())
-                }
-                .frame(maxWidth: .infinity).padding(.vertical, 10)
-            } else if vm.phase == .done {
-                VStack(spacing: 4) {
-                    Label(vm.banner, systemImage: "checkmark.circle.fill").foregroundColor(.green).font(.callout.bold())
-                    if !vm.note.isEmpty { Text(vm.note).font(.caption).foregroundColor(.yellow.opacity(0.9)).multilineTextAlignment(.center) }
-                }
-                .frame(maxWidth: .infinity).padding(.vertical, 10)
-            } else {
-                HStack(spacing: 6) {
-                    Text("当前账号").font(.caption).foregroundColor(.white.opacity(0.5))
-                    Text(vm.current).font(.caption.bold())
-                        .padding(.horizontal, 8).padding(.vertical, 3)
-                        .background(Color.indigo.opacity(0.3)).foregroundColor(.indigo.opacity(1.4))
-                        .clipShape(Capsule())
-                    Spacer()
-                }
+    // MARK: 安全检查（折叠为一行）
+
+    var auditSection: some View {
+        VStack(spacing: 10) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) { showChecks.toggle() }
+            } label: {
                 HStack(spacing: 10) {
-                    accountButton("A", subtitle: vm.current == "A" ? "当前" : "已建档")
-                    accountButton("B", subtitle: vm.current == "B" ? "当前" : (vm.hasB ? "已建档" : "未初始化"))
+                    Image(systemName: vm.counts.fail > 0 ? "xmark.shield.fill" : "checkmark.shield.fill")
+                        .font(.system(size: 13))
+                        .foregroundColor(vm.counts.fail > 0 ? .red : .green)
+                    Text("安全检查").font(.system(size: 13, weight: .semibold)).foregroundColor(.white)
+                    Spacer()
+                    Text("\(vm.counts.ok)/\(vm.rows.count) 通过")
+                        .font(.system(size: 12)).foregroundColor(.white.opacity(0.55))
+                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
+                        .rotationEffect(.degrees(showChecks ? 90 : 0))
+                        .foregroundColor(.white.opacity(0.3))
                 }
+                .padding(.horizontal, 14)
+                .frame(height: 44)
+                .background(Color.white.opacity(0.05))
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.08)))
+            }
+            .buttonStyle(.plain)
+
+            if showChecks || vm.phase == .failed || vm.phase == .fixing {
+                checksCard
             }
         }
-        .padding(12)
-        .background(Color.white.opacity(0.05))
-        .clipShape(RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.white.opacity(0.08)))
     }
 
-    func accountButton(_ t: String, subtitle: String) -> some View {
-        Button { vm.switchTo(t) } label: {
-            VStack(spacing: 4) {
-                Text("账号 \(t)").font(.headline).foregroundColor(.white)
-                Text(subtitle).font(.caption2).foregroundColor(.white.opacity(0.55))
+    // MARK: 账号区（1 张当前卡 + 紧凑行 + 空槽）
+
+    var accountSection: some View {
+        VStack(spacing: 10) {
+            HStack(alignment: .center, spacing: 8) {
+                Text("账号").font(.system(size: 17, weight: .bold)).foregroundColor(.white)
+                Text("· \(vm.filledSlots)/\(vm.slotCapacity) 已启用")
+                    .font(.system(size: 11)).foregroundColor(.white.opacity(0.45))
+                Spacer()
+                Button { showAddNotice = true } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "plus").font(.system(size: 10, weight: .bold))
+                        Text("添加账号").font(.system(size: 12, weight: .semibold))
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(height: 30)
+                    .background(LinearGradient(colors: [Color.indigo.opacity(0.95), Color.purple.opacity(0.85)],
+                                               startPoint: .topLeading, endPoint: .bottomTrailing))
+                    .foregroundColor(.white)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+                .buttonStyle(.plain)
+                .help("最多 4 个账号；新增第 3 个需扩展 core")
             }
-            .frame(maxWidth: .infinity).padding(.vertical, 14)
+
+            if !vm.banner.isEmpty {
+                HStack(spacing: 6) {
+                    if vm.phase == .switching { ProgressView().scaleEffect(0.6) }
+                    Text(vm.banner).font(.system(size: 11))
+                        .foregroundColor(vm.phase == .done ? .green : .white.opacity(0.8))
+                    Spacer()
+                }
+                .padding(.horizontal, 4)
+            }
+
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 10) {
+                    ForEach(vm.accounts) { a in
+                        if a.isCurrent { currentCard(a) } else { compactRow(a) }
+                    }
+                    ForEach(0..<max(0, min(vm.slotCapacity - vm.filledSlots, 4)), id: \.self) { i in
+                        emptySlot(vm.filledSlots + i + 1)
+                    }
+                }
+                .padding(.bottom, 2)
+            }
+            .frame(maxHeight: .infinity)
+        }
+    }
+
+    func avatarView(_ a: Account, size: CGFloat) -> some View {
+        let ring: LinearGradient = a.isCurrent
+            ? LinearGradient(colors: [Color.indigo, Color.purple], startPoint: .topLeading, endPoint: .bottomTrailing)
+            : LinearGradient(colors: [Color.white.opacity(0.18), Color.white.opacity(0.08)], startPoint: .top, endPoint: .bottom)
+        return ZStack {
+            Circle().fill(Color.white.opacity(0.05))
+            Circle().strokeBorder(ring, lineWidth: a.isCurrent ? 2 : 1)
+                .padding(1)
+            if a.isLoggedIn {
+                Text(String(a.displayName.prefix(1)).lowercased())
+                    .font(.system(size: size * 0.42, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.92))
+            } else {
+                Image(systemName: "person")
+                    .font(.system(size: size * 0.34))
+                    .foregroundColor(.white.opacity(0.35))
+            }
+        }
+        .frame(width: size, height: size)
+    }
+
+    @ViewBuilder
+    func stateBadge(_ a: Account) -> some View {
+        if a.isCurrent {
+            Text("当前")
+                .font(.system(size: 10, weight: .semibold))
+                .padding(.horizontal, 8).padding(.vertical, 3)
+                .background(Color.indigo.opacity(0.25))
+                .foregroundColor(Color.indigo.opacity(1.4))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+        } else if !a.isLoggedIn {
+            Text("未登录")
+                .font(.system(size: 10))
+                .padding(.horizontal, 8).padding(.vertical, 3)
+                .background(Color.white.opacity(0.06))
+                .foregroundColor(.white.opacity(0.4))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+        }
+    }
+
+    @ViewBuilder
+    func identityLine(_ a: Account) -> some View {
+        if let email = a.email {
+            Text(email)
+                .font(.system(size: 11.5)).foregroundColor(.white.opacity(0.5))
+                .lineLimit(1).truncationMode(.middle)
+        } else if a.isLoggedIn {
+            Text("已登录 · \(a.billing ?? "订阅")")
+                .font(.system(size: 11.5)).foregroundColor(.white.opacity(0.5)).lineLimit(1)
+        } else {
+            Text("尚无身份")
+                .font(.system(size: 11.5)).foregroundColor(.white.opacity(0.4)).lineLimit(1)
+        }
+    }
+
+    func currentCard(_ a: Account) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .top, spacing: 12) {
+                avatarView(a, size: 56)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(a.displayName)
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundColor(.white).lineLimit(1)
+                    }
+                    identityLine(a)
+                }
+                Spacer(minLength: 4)
+                stateBadge(a)
+            }
+            .padding(.horizontal, 16).padding(.top, 16)
+
+            HStack(spacing: 6) {
+                Image(systemName: a.isLoggedIn ? "checkmark.circle" : "circle")
+                    .font(.system(size: 10))
+                Text(a.isLoggedIn ? "已登录" : "未登录").font(.system(size: 11))
+                if let billing = a.billing {
+                    Text("·").font(.system(size: 11)).foregroundColor(.white.opacity(0.3))
+                    Text(billing).font(.system(size: 11))
+                }
+                Spacer()
+                if let u = a.uuidShort {
+                    Text(u).font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.35))
+                }
+            }
+            .foregroundColor(.white.opacity(0.55))
+            .padding(.horizontal, 16).padding(.top, 10)
+
+            ageBand(a).padding(.horizontal, 16).padding(.top, 12)
+            metricsRow(a).padding(.horizontal, 16).padding(.top, 12)
+
+            HStack(spacing: 6) {
+                Image(systemName: "clock.arrow.circlepath").font(.system(size: 10))
+                Text(a.lastSwitch.map { "上次切换 \(relative($0))" } ?? "上次切换 暂无记录")
+                    .font(.system(size: 11))
+            }
+            .foregroundColor(.white.opacity(0.4))
+            .padding(.horizontal, 16).padding(.top, 10)
+
+            actionsRow(a).padding(.horizontal, 16).padding(.top, 10).padding(.bottom, 14)
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 16)
+                .fill(LinearGradient(colors: [Color.indigo.opacity(0.16), Color.white.opacity(0.04)],
+                                     startPoint: .topLeading, endPoint: .bottomTrailing))
+        )
+        .overlay(alignment: .leading) {
+            RoundedRectangle(cornerRadius: 2)
+                .fill(LinearGradient(colors: [Color.indigo, Color.purple], startPoint: .top, endPoint: .bottom))
+                .frame(width: 3).padding(.vertical, 18)
+        }
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.white.opacity(0.10)))
+    }
+
+    func compactRow(_ a: Account) -> some View {
+        HStack(spacing: 12) {
+            avatarView(a, size: 36)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(a.displayName)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(.white).lineLimit(1)
+                Text(a.isLoggedIn ? (a.email ?? "已登录 · \(a.billing ?? "订阅")") : "尚无身份")
+                    .font(.system(size: 11)).foregroundColor(.white.opacity(0.45)).lineLimit(1)
+                Text(compactMeta(a))
+                    .font(.system(size: 10)).foregroundColor(.white.opacity(0.3)).lineLimit(1)
+            }
+            Spacer(minLength: 4)
+
+            Menu {
+                Button("重命名…") { renameTarget = a; renameText = a.alias ?? "" }
+                if !a.isCurrent {
+                    Button("移除…", role: .destructive) { confirmRemove = a }
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 12))
+                    .foregroundColor(.white.opacity(0.4))
+                    .frame(width: 24, height: 24)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+
+            Button { vm.switchTo(a.slot) } label: {
+                HStack(spacing: 4) {
+                    Text(a.isLoggedIn ? "切换" : "登录并启用")
+                        .font(.system(size: 11, weight: .semibold))
+                    Image(systemName: "arrow.right").font(.system(size: 9, weight: .semibold))
+                }
+                .padding(.horizontal, 10).frame(height: 26)
+                .background(Color.indigo.opacity(0.85))
+                .foregroundColor(.white)
+                .clipShape(RoundedRectangle(cornerRadius: 7))
+            }
+            .buttonStyle(.plain)
+            .disabled(vm.busy)
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 64)
+        .background(Color.white.opacity(0.04))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.07)))
+    }
+
+    func compactMeta(_ a: Account) -> String {
+        var parts: [String] = []
+        if let d = a.localDays { parts.append(d == 0 ? "今天新建" : "本地 \(d) 天") }
+        if let s = a.sizeBytes { parts.append(sizeText(s)) }
+        if let u = a.uuidShort { parts.append(u) }
+        return parts.joined(separator: " · ")
+    }
+
+    func emptySlot(_ index: Int) -> some View {
+        Button { showAddNotice = true } label: {
+            HStack(spacing: 12) {
+                ZStack {
+                    Circle().fill(Color.white.opacity(0.03))
+                    Image(systemName: "plus").font(.system(size: 13)).foregroundColor(.white.opacity(0.3))
+                }
+                .frame(width: 36, height: 36)
+                Text("添加账号").font(.system(size: 12, weight: .medium)).foregroundColor(.white.opacity(0.5))
+                Spacer()
+                Text("空槽位 \(index)").font(.system(size: 10)).foregroundColor(.white.opacity(0.25))
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 56)
             .background(
-                vm.current == t
-                ? LinearGradient(colors: [Color.indigo.opacity(0.6), Color.purple.opacity(0.5)], startPoint: .top, endPoint: .bottom)
-                : LinearGradient(colors: [Color.white.opacity(0.08), Color.white.opacity(0.05)], startPoint: .top, endPoint: .bottom)
+                RoundedRectangle(cornerRadius: 12)
+                    .strokeBorder(Color.white.opacity(0.10), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
             )
-            .clipShape(RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).stroke(vm.current == t ? Color.indigo : Color.white.opacity(0.1), lineWidth: 1.2))
-            .scaleEffect(vm.current == t ? 1.0 : 0.985)
         }
         .buttonStyle(.plain)
-        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: vm.current)
+    }
+
+    func ageBand(_ a: Account) -> some View {
+        HStack(spacing: 0) {
+            ageCell("注册", a.regDays, a.registeredAt)
+            Rectangle().fill(Color.white.opacity(0.08)).frame(width: 1, height: 34).padding(.horizontal, 14)
+            ageCell("本地", a.localDays, a.localSince)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+        .background(Color.white.opacity(0.035))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    func ageCell(_ title: String, _ days: Int?, _ date: Date?) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                Text(title).font(.system(size: 11)).foregroundColor(.white.opacity(0.5))
+                if let d = days {
+                    Text("\(d)").font(.system(size: 15, weight: .semibold)).foregroundColor(.white)
+                    Text("天").font(.system(size: 11)).foregroundColor(.white.opacity(0.5))
+                } else {
+                    Text("—").font(.system(size: 13)).foregroundColor(.white.opacity(0.4))
+                }
+            }
+            Text(date.map { dayString($0) } ?? "—")
+                .font(.system(size: 10)).foregroundColor(.white.opacity(0.3))
+        }
+    }
+
+    func metricsRow(_ a: Account) -> some View {
+        HStack(spacing: 0) {
+            metricCell("快照大小", a.sizeBytes.map { sizeText($0) } ?? "—")
+            Rectangle().fill(Color.white.opacity(0.08)).frame(width: 1, height: 28).padding(.horizontal, 12)
+            metricCell("最后更新", a.updatedAt.map { relative($0) } ?? "—")
+            Rectangle().fill(Color.white.opacity(0.08)).frame(width: 1, height: 28).padding(.horizontal, 12)
+            metricCell("会话有效至", untilText(a.sessionUntil))
+        }
+    }
+
+    func metricCell(_ title: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(.system(size: 10)).foregroundColor(.white.opacity(0.45))
+            Text(value).font(.system(size: 12.5, weight: .semibold))
+                .foregroundColor(.white.opacity(0.92)).lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    func actionsRow(_ a: Account) -> some View {
+        HStack(spacing: 12) {
+            Button { vm.switchTo(a.slot) } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: a.isCurrent ? "checkmark" : "arrow.left.arrow.right")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text(a.isCurrent ? "已在用" : (a.isLoggedIn ? "切换到此账号" : "登录并启用"))
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 32)
+                .background(a.isCurrent ? Color.white.opacity(0.06) : Color.indigo.opacity(0.85))
+                .foregroundColor(a.isCurrent ? Color.white.opacity(0.35) : .white)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+            .buttonStyle(.plain)
+            .disabled(a.isCurrent || vm.busy)
+
+            textAction("重命名") { renameTarget = a; renameText = a.alias ?? "" }
+            if a.isCurrent {
+                Text("移除…").font(.system(size: 11)).foregroundColor(.white.opacity(0.2))
+                    .help("当前账号不能直接移除：需先切到其他账号")
+            } else {
+                textAction("移除…", danger: true) { confirmRemove = a }
+            }
+        }
+    }
+
+    func textAction(_ title: String, danger: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(danger ? Color.orange.opacity(0.9) : Color.white.opacity(0.55))
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: 时间/尺寸格式化
+
+    func sizeText(_ bytes: Int64) -> String {
+        let gb = Double(bytes) / 1_073_741_824
+        if gb >= 1 { return String(format: "%.0f GB", gb) }
+        return String(format: "%.0f MB", Double(bytes) / 1_048_576)
+    }
+
+    func dayString(_ d: Date) -> String {
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"; return f.string(from: d)
+    }
+
+    func relative(_ d: Date) -> String {
+        let cal = Calendar.current
+        if cal.isDateInToday(d) {
+            let f = DateFormatter(); f.dateFormat = "HH:mm"
+            return "今天 \(f.string(from: d))"
+        }
+        let days = cal.dateComponents([.day], from: cal.startOfDay(for: d), to: cal.startOfDay(for: Date())).day ?? 0
+        if days == 1 { return "昨天" }
+        return "\(max(days, 0)) 天前"
+    }
+
+    func untilText(_ d: Date?) -> String {
+        guard let d = d else { return "—" }
+        let f = DateFormatter(); f.dateFormat = "MM-dd"
+        return f.string(from: d)
     }
 
     var retryCard: some View {
@@ -836,6 +1387,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         bind()
         VM.shared.startAutoRefresh()
         VM.log("app launched pid=\(getpid())")
+        // 菜单栏常驻 + Window 场景：确保启动时主窗口可见（避免恢复成“已关闭”而只留菜单栏图标）
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { WindowBridge.show() }
     }
 
     private func setupStatusItem() {
@@ -1082,6 +1635,37 @@ enum Launcher {
         if CommandLine.arguments.contains("--selftest") {
             exit(runSelfTest() ? 0 : 1)
         }
+        if CommandLine.arguments.contains("--render-shot") {
+            renderShot()
+            exit(0)
+        }
         SwitcherApp.main()
     }
+}
+
+
+@MainActor
+func renderShot() {
+    _ = NSApplication.shared
+    let vm = VM.shared
+    vm.refresh(animated: false)
+    let view = ContentView(vm: vm).frame(width: 440, height: 860)
+    let host = NSHostingView(rootView: view)
+    host.frame = NSRect(x: 0, y: 0, width: 440, height: 860)
+    host.wantsLayer = true
+    let deadline = Date().addingTimeInterval(6)
+    while Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+    }
+    host.layoutSubtreeIfNeeded()
+    guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else {
+        FileHandle.standardError.write(Data("render: no bitmap\n".utf8)); exit(1)
+    }
+    rep.size = host.bounds.size
+    host.cacheDisplay(in: host.bounds, to: rep)
+    guard let data = rep.representation(using: .png, properties: [:]) else {
+        FileHandle.standardError.write(Data("render: png failed\n".utf8)); exit(1)
+    }
+    try? data.write(to: URL(fileURLWithPath: "/tmp/ui-render.png"))
+    print("rendered /tmp/ui-render.png")
 }

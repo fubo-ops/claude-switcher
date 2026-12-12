@@ -8,3 +8,6 @@ last-check.txt
 _trash/
 __pycache__/
 *.pyc
+
+# 本地设计稿（mockup 含个人示例数据，不提交）
+design/
