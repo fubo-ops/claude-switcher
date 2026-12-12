@@ -332,10 +332,18 @@ final class VM: ObservableObject {
             }
             let parsed = VM.parseCheckOutput(raw)
             self.run(["status"]) { st in
-                if st.contains("current=B") { self.current = "B" }
-                else if st.contains("current=A") { self.current = "A" }
-                else { self.current = "未初始化" }
-                self.hasB = st.contains("hasB=1")
+                var parsedCurrent = "未初始化"
+                for field in st.split(whereSeparator: { $0 == " " || $0 == "\n" }) {
+                    if field.hasPrefix("current=") {
+                        let v = String(field.dropFirst("current=".count))
+                        if v != "none" { parsedCurrent = v }
+                    } else if field == "hasB=1" {
+                        self.hasB = true
+                    } else if field == "hasB=0" {
+                        self.hasB = false
+                    }
+                }
+                self.current = parsedCurrent
                 self.apply(parsed: parsed, animated: animated)
             }
         }
@@ -427,10 +435,10 @@ final class VM: ObservableObject {
     /// 只能移除「非当前」的存档；当前账号需先切走（与设计稿一致）
     func removeArchive(_ account: Account) {
         guard !account.isCurrent else { return }
-        let dir = AccountStore.accountsDir + "/" + account.slot
-        try? FileManager.default.removeItem(atPath: dir)
-        VM.log("remove archive slot=\(account.slot)")
-        reloadAccounts()
+        run(["remove", account.slot]) { out in
+            VM.log("remove slot=\(account.slot) out=\(out)")
+            self.refresh(animated: false)
+        }
     }
 
     static let addAccountNotice = "当前 core 只支持 A/B 两个存档。添加第 3 个账号需要扩展 claude-switch.sh 与 accounts/ 结构，暂未支持。"
@@ -438,7 +446,7 @@ final class VM: ObservableObject {
     func switchTo(_ target: String) {
         guard phase == .ready || phase == .done, !running else { return }
         running = true
-        let firstB = (target == "B" && !hasB)
+        let isNewSlot = !accounts.contains(where: { $0.slot == target })
         phase = .switching
         banner = "正在切换到账号 \(target)…"
         startTick()
@@ -457,7 +465,7 @@ final class VM: ObservableObject {
             self.phase = .done
             self.reloadAccounts()
             self.banner = out.hasPrefix("INFO:") ? "当前已是账号 \(target)" : "已切换到账号 \(target)"
-            self.note = firstB && !out.hasPrefix("INFO:") ? "B 号首次使用：请在打开的 Claude 里登录 B 账号，登录一次即可。" : ""
+            self.note = isNewSlot && !out.hasPrefix("INFO:") ? "账号 \(target) 是新槽位：请在打开的 Claude 里登录，登录一次即可。" : ""
             VM.log("switch done target=\(target) 用时会话结束")
             // 常驻菜单栏：切换完成后只收起窗口，不退出进程（旧版会 terminate）
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) { WindowBridge.hide() }
@@ -525,7 +533,7 @@ enum AccountStore {
     static let logPath = home + "/Library/Logs/claude-switch.log"
 
     /// 当前只支持 A/B 两个存档；UI 按 4 槽位展示（新增账号需扩展 core）
-    static let slots = ["A", "B"]
+    static let slots = ["A", "B", "C", "D"]
 
     static func readOAuth() -> [String: Any]? {
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: home + "/.claude.json")),
@@ -657,7 +665,10 @@ enum AccountStore {
                                 isCurrent: slot == current, isLoggedIn: loggedIn,
                                 alias: aliases[slot]))
         }
-        return list
+        return list.sorted { a, b in
+            if a.isCurrent != b.isCurrent { return a.isCurrent }
+            return a.slot < b.slot
+        }
     }
 }
 
@@ -668,6 +679,7 @@ struct ContentView: View {
 
     @State private var showChecks = false
     @State private var showAddNotice = false
+    @State private var addSlot: String?
     @State private var confirmRemove: Account?
     @State private var renameTarget: Account?
     @State private var renameText = ""
@@ -856,7 +868,7 @@ struct ContentView: View {
                 Text("· \(vm.filledSlots)/\(vm.slotCapacity) 已启用")
                     .font(.system(size: 11)).foregroundColor(.white.opacity(0.45))
                 Spacer()
-                Button { showAddNotice = true } label: {
+                Button { requestAdd() } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "plus").font(.system(size: 10, weight: .bold))
                         Text("添加账号").font(.system(size: 12, weight: .semibold))
@@ -1071,7 +1083,7 @@ struct ContentView: View {
     }
 
     func emptySlot(_ index: Int) -> some View {
-        Button { showAddNotice = true } label: {
+        Button { requestAdd() } label: {
             HStack(spacing: 12) {
                 ZStack {
                     Circle().fill(Color.white.opacity(0.03))
@@ -1126,7 +1138,7 @@ struct ContentView: View {
             Rectangle().fill(Color.white.opacity(0.08)).frame(width: 1, height: 28).padding(.horizontal, 12)
             metricCell("最后更新", a.updatedAt.map { relative($0) } ?? "—")
             Rectangle().fill(Color.white.opacity(0.08)).frame(width: 1, height: 28).padding(.horizontal, 12)
-            metricCell("会话有效至", untilText(a.sessionUntil))
+            metricCell("会话有效至", untilText(a.isLoggedIn ? a.sessionUntil : nil))
         }
     }
 
@@ -1140,22 +1152,25 @@ struct ContentView: View {
     }
 
     func actionsRow(_ a: Account) -> some View {
-        HStack(spacing: 12) {
+        let locked = a.isCurrent && a.isLoggedIn
+        let primary = a.isCurrent ? (a.isLoggedIn ? "已在用" : "登录并启用")
+                                  : (a.isLoggedIn ? "切换到此账号" : "登录并启用")
+        return HStack(spacing: 12) {
             Button { vm.switchTo(a.slot) } label: {
                 HStack(spacing: 5) {
-                    Image(systemName: a.isCurrent ? "checkmark" : "arrow.left.arrow.right")
+                    Image(systemName: locked ? "checkmark" : (a.isLoggedIn ? "arrow.left.arrow.right" : "person.badge.key"))
                         .font(.system(size: 10, weight: .semibold))
-                    Text(a.isCurrent ? "已在用" : (a.isLoggedIn ? "切换到此账号" : "登录并启用"))
+                    Text(primary)
                         .font(.system(size: 12, weight: .semibold))
                 }
                 .frame(maxWidth: .infinity)
                 .frame(height: 32)
-                .background(a.isCurrent ? Color.white.opacity(0.06) : Color.indigo.opacity(0.85))
-                .foregroundColor(a.isCurrent ? Color.white.opacity(0.35) : .white)
+                .background(locked ? Color.white.opacity(0.06) : Color.indigo.opacity(0.85))
+                .foregroundColor(locked ? Color.white.opacity(0.35) : .white)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
             }
             .buttonStyle(.plain)
-            .disabled(a.isCurrent || vm.busy)
+            .disabled(locked || vm.busy)
 
             textAction("重命名") { renameTarget = a; renameText = a.alias ?? "" }
             if a.isCurrent {
@@ -1165,6 +1180,15 @@ struct ContentView: View {
                 textAction("移除…", danger: true) { confirmRemove = a }
             }
         }
+    }
+
+    var nextFreeSlot: String? {
+        let taken = Set(vm.accounts.map { $0.slot })
+        return AccountStore.slots.first(where: { !taken.contains($0) })
+    }
+
+    func requestAdd() {
+        if let slot = nextFreeSlot { addSlot = slot } else { showAddNotice = true }
     }
 
     func textAction(_ title: String, danger: Bool = false, action: @escaping () -> Void) -> some View {
@@ -1464,11 +1488,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
 
         let canSwitch = (vm.phase == .ready || vm.phase == .done) && !vm.running
-        for t in ["A", "B"] {
-            let mi = NSMenuItem(title: "切换到账号 \(t)", action: #selector(actSwitch(_:)), keyEquivalent: "")
+        for a in vm.accounts {
+            let mi = NSMenuItem(title: "切换到 \(a.displayName)", action: #selector(actSwitch(_:)), keyEquivalent: "")
             mi.target = self
-            mi.representedObject = t
-            mi.state = vm.current == t ? .on : .off
+            mi.representedObject = a.slot
+            mi.state = a.isCurrent ? .on : .off
             mi.isEnabled = canSwitch
             menu.addItem(mi)
         }

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Claude 账号切换器 - 核心脚本 (通用版)
-# 用法: claude-switch.sh check | status | switch A|B | checkdetail | fix | set-region | update [--auto] | diagnose-proxy
+# 用法: claude-switch.sh check | status | switch A|B|C|D | remove A|B|C|D | checkdetail | fix | set-region | update [--auto] | diagnose-proxy
 set -u
 export LC_ALL=en_US.UTF-8
 
@@ -154,6 +154,17 @@ LOG="$HOME/Library/Logs/claude-switch.log"
 CLASH_DIR="$HOME/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev"
 ROUTE_MISSED=""
 mkdir -p "$BASE/accounts"
+
+# 账号槽位（A–D）；一个槽位对应 accounts/<槽位> 一份完整快照
+SLOTS="A B C D"
+slot_valid() { case "${1:-}" in A|B|C|D) return 0;; *) return 1;; esac; }
+slot_taken() { [ -d "$BASE/accounts/$1" ]; }
+next_slot() {
+    for s in $SLOTS; do
+        slot_taken "$s" || { echo "$s"; return 0; }
+    done
+    return 1
+}
 
 log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $1" >>"$LOG"; }
 
@@ -897,9 +908,11 @@ fingerprint() {
 
 status() {
     cur="none"; [ -f "$BASE/current" ] && cur=$(cat "$BASE/current")
-    hasA=0; [ -d "$BASE/accounts/A" ] && hasA=1
-    hasB=0; [ -d "$BASE/accounts/B" ] && hasB=1
-    echo "current=$cur hasA=$hasA hasB=$hasB"
+    out="current=$cur"
+    for s in $SLOTS; do
+        if slot_taken "$s"; then out="$out has$s=1"; else out="$out has$s=0"; fi
+    done
+    echo "$out"
 }
 
 quit_claude() {
@@ -977,7 +990,11 @@ copy_tree() {
 }
 
 switch_to() {
-    target="$1"
+    target="${1:-}"
+    if ! slot_valid "$target"; then
+        echo "FAIL:无效账号槽位「${target:-}」（仅支持 A–D）"
+        return 1
+    fi
     cur="none"; [ -f "$BASE/current" ] && cur=$(cat "$BASE/current")
     just_archived=0
 
@@ -1025,6 +1042,17 @@ switch_to() {
     return 0
 }
 
+remove_slot() {
+    local target="${1:-}"
+    if ! slot_valid "$target"; then echo "FAIL:无效账号槽位「$target」（仅支持 A–D）"; return 1; fi
+    local cur="none"; [ -f "$BASE/current" ] && cur=$(cat "$BASE/current")
+    if [ "$target" = "$cur" ]; then echo "FAIL:当前账号不能移除，请先切换到其他账号"; return 1; fi
+    if ! slot_taken "$target"; then echo "FAIL:账号$target 不存在"; return 1; fi
+    rm -rf "${BASE:?}/accounts/$target" || { echo "FAIL:删除失败"; return 1; }
+    log "已移除账号$target 存档"
+    echo "OK:已移除账号$target"
+}
+
 case "${1:-}" in
     check)  check ;;
     checkdetail)
@@ -1039,9 +1067,10 @@ case "${1:-}" in
     fix) fix ;;
     status) status ;;
     switch) switch_to "${2:-}" ;;
+    remove) remove_slot "${2:-}" ;;
     set-region) set_region ;;
     update) self_update "${2:-}" ;;
     write-merge-rules) write_merge_rules ;;  # 隐藏入口:供安装器调用,保证两处合并逻辑一致
     fingerprint) fingerprint ;;
-    *) echo "用法: claude-switch.sh check|checkdetail|fix|status|switch A|B|set-region|update [--auto]|fingerprint|diagnose-proxy [--proxy URL|--config FILE]"; exit 2 ;;
+    *) echo "用法: claude-switch.sh check|checkdetail|fix|status|switch A|B|C|D|remove A|B|C|D|set-region|update [--auto]|fingerprint|diagnose-proxy [--proxy URL|--config FILE]"; exit 2 ;;
 esac
