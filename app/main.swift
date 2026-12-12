@@ -84,6 +84,7 @@ final class VM: ObservableObject {
 
     private var ticker: Timer?
     private var autoTicker: Timer?
+    private var accountTicker: Timer?
     /// 是否有脚本在跑（与 phase 解耦：初始 phase 就是 .checking，不能据此判断）
     private(set) var running = false
     /// 后台静默刷新时不算“忙”，避免每分钟闪一次扫描条
@@ -267,6 +268,16 @@ final class VM: ObservableObject {
         t.tolerance = 8
         RunLoop.main.add(t, forMode: .common)
         autoTicker = t
+
+        // 账号数据（大小/身份/会话）单独 15 秒刷新，登录后不必等满 60 秒
+        accountTicker?.invalidate()
+        let a = Timer(timeInterval: 15, repeats: true) { [weak self] _ in
+            guard let self, !self.running else { return }
+            self.reloadAccounts()
+        }
+        a.tolerance = 3
+        RunLoop.main.add(a, forMode: .common)
+        accountTicker = a
     }
 
     // MARK: 执行核心脚本
@@ -587,16 +598,32 @@ enum AccountStore {
     private static let emailCacheLock = NSLock()
     private static var emailCache: [String: (Date, String?)] = [:]
 
-    static func cachedEmail(_ dir: String, mtime: Date?) -> String? {
+    static func metaPath(_ slot: String) -> String { base + "/meta/" + slot + ".json" }
+    static func readMeta(_ slot: String) -> [String: Any]? { readJSON(metaPath(slot)) }
+    static func writeMeta(_ slot: String, _ dict: [String: Any]) {
+        let dir = base + "/meta"
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        if let d = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys]) {
+            try? d.write(to: URL(fileURLWithPath: metaPath(slot)), options: .atomic)
+        }
+    }
+
+    static func cachedEmail(_ dir: String, mtime: Date?, slot: String, metaEmail: String?) -> String? {
+        if let e = metaEmail { return e }
         emailCacheLock.lock(); defer { emailCacheLock.unlock() }
         if let c = emailCache[dir], let m = mtime, abs(c.0.timeIntervalSince(m)) < 1 { return c.1 }
-        let e = emailsInIndexedDB(dir).first
+        var e = emailsInIndexedDB(dir).first
+        if e == nil {
+            // 首轮限时扫描没命中：后台再做一次更大范围的兜底扫描，结果会写进 meta 持久化
+            e = emailsInIndexedDB(dir, deadline: 10, maxFiles: 3000, maxSize: 32_000_000).first
+        }
         emailCache[dir] = (mtime ?? Date(), e)
         return e
     }
 
     /// 从快照/在用目录的 IndexedDB 里找账号邮箱（Claude 缓存了当前账号信息）
-    static func emailsInIndexedDB(_ dir: String, deadline: TimeInterval = 2.0) -> [String] {
+    static func emailsInIndexedDB(_ dir: String, deadline: TimeInterval = 2.0,
+                                  maxFiles: Int = 240, maxSize: Int = 8_000_000) -> [String] {
         let fm = FileManager.default
         let idx = dir + "/IndexedDB"
         guard let en = fm.enumerator(atPath: idx) else { return [] }
@@ -606,10 +633,10 @@ enum AccountStore {
         let stop = Date().addingTimeInterval(deadline)
         var scanned = 0
         while let rel = en.nextObject() as? String {
-            if Date() > stop || scanned > 240 { break }
+            if Date() > stop || scanned > maxFiles { break }
             let full = idx + "/" + rel
             guard let attrs = try? fm.attributesOfItem(atPath: full),
-                  let size = attrs[.size] as? Int, size > 0, size < 8_000_000 else { continue }
+                  let size = attrs[.size] as? Int, size > 0, size < maxSize else { continue }
             guard let data = try? Data(contentsOf: URL(fileURLWithPath: full)) else { continue }
             scanned += 1
             let text = String(decoding: data, as: UTF8.self)
@@ -685,8 +712,12 @@ enum AccountStore {
 
             // 身份判据：UUID 与本机 Claude Code 登录账号一致 → 用 oauthAccount；
             // 否则从该环境的 IndexedDB 缓存里取账号邮箱（Claude 会缓存登录账号信息）；都取不到才算未登录。
+            let meta = readMeta(slot)
+            let metaEmail = meta?["email"] as? String
+            let firstSeen = (meta?["firstSeenAt"] as? Double).map { Date(timeIntervalSince1970: $0) }
+
             let identityMatch = (uuid != nil && uuid == oauthUuid)
-            let cachedEmail = identityMatch ? nil : cachedEmail(dir, mtime: updated)
+            let cachedEmail = identityMatch ? nil : cachedEmail(dir, mtime: updated, slot: slot, metaEmail: metaEmail)
             let loggedIn = identityMatch || cachedEmail != nil
             localSince = [localSince, session.created].compactMap { $0 }.min()
 
@@ -702,7 +733,18 @@ enum AccountStore {
             } else if let e = cachedEmail {
                 name = String(e.split(separator: "@").first ?? "Claude 账号")
                 email = e
+                // 非 Claude Code 登录账号拿不到服务端注册日期，用「本机首次见到该账号」作为注册日近似
+                registeredAt = firstSeen
             }
+
+            // 持久化身份与首见时间（用于下次刷新/切走后的存档展示；不写入 accounts/ 快照结构）
+            var newMeta = meta ?? [:]
+            var changed = (meta == nil)
+            if newMeta["firstSeenAt"] == nil { newMeta["firstSeenAt"] = Date().timeIntervalSince1970; changed = true }
+            if let u = uuid, (newMeta["uuid"] as? String) != u { newMeta["uuid"] = u; changed = true }
+            if let e = email, (newMeta["email"] as? String) != e { newMeta["email"] = e; changed = true }
+            if name != "未登录", (newMeta["name"] as? String) != name { newMeta["name"] = name; changed = true }
+            if changed { writeMeta(slot, newMeta) }
 
             list.append(Account(id: slot, slot: slot, name: name, email: email, billing: billing,
                                 uuid: uuid, registeredAt: registeredAt, localSince: localSince,
@@ -1490,6 +1532,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         VM.shared.$current
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.refreshStatusItem() }
+            .store(in: &cancellables)
+        // 窗口/App 重新激活时立刻刷新账号数据；检查结果过期超过 30 秒则顺带重跑一次安检
+        NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+            .receive(on: RunLoop.main)
+            .sink { _ in
+                VM.shared.reloadAccounts()
+                if let last = VM.shared.lastCheckAt, Date().timeIntervalSince(last) < 30 { return }
+                VM.shared.refresh(animated: false, auto: true)
+            }
             .store(in: &cancellables)
     }
 
