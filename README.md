@@ -21,7 +21,7 @@ AI 平台的风控早已不只看 IP：时区、Locale、DNS 出口、WebRTC 候
 |---|---|
 | **14 项环境审计** | 代理内核 / TUN / 出口 IP / IP 一致性 / 时区 / 地区 / IPv6 / DNS / WebRTC / 保镖 / 置顶路由 / 客户端语言 / ASN / 生态可达性，任一不过拒绝启动 |
 | **Kill-Switch** | root 守护进程每 10s 巡检，隧道中断即刻终止 Claude，把裸连窗口压到秒级 |
-| **多账号快照隔离** | A/B 账号各自持有独立 OAuth 凭据与本地状态，切换时原子封存/载入（APFS clonefile COW） |
+| **多账号快照隔离** | A–D 最多 4 个账号各自持有独立 OAuth 凭据与本地状态，切换时原子封存/载入（APFS clonefile COW） |
 | **配置漂移自愈** | 时区/代理配置被系统或其他软件改动后自动回滚并留痕 |
 | **WebRTC 泄漏探针** | 纯标准库手写 STUN 协议栈，多节点交叉验证，不依赖浏览器 |
 | **设备指纹体检** | 字体地区特征、GPU、虚拟机检测（`fingerprint`） |
@@ -31,7 +31,7 @@ AI 平台的风控早已不只看 IP：时区、Locale、DNS 出口、WebRTC 候
 ### v2 新增（本仓库）
 
 - **菜单栏常驻彩色盾牌**：绿=全部通过、黄=有告警、红=有失败、蓝=检查中；tooltip 显示账号与计数
-- **菜单栏面板**：状态摘要、通过/告警/失败计数、上次检查时间、重新检查、打开主窗口、切换 A/B、退出
+- **菜单栏面板**：状态摘要、通过/告警/失败计数、上次检查时间、重新检查、打开主窗口、切换账号（A–D）、退出
 - **每 60 秒后台静默自检**，窗口不闪、状态实时同步
 - **检查逐行「扫描点亮」动画** + 流动扫描条 + 实时耗时
 - **网络自动恢复**：断网后无需人工介入，`local.claude-netguard` 每 10s 巡检，15s 未恢复即自动重连并留痕（`~/Library/Logs/claude-netguard.log`）
@@ -69,8 +69,8 @@ cd claude-switcher
 ## 使用
 
 1. 打开 `~/Applications/Claude切换器.app`（启动台/Spotlight 搜「Claude切换器」）→ 等 14 项检查
-2. 全绿 → 选账号 A（首次会把当前登录收编为 A）或 B
-3. 之后 A/B 随切随用；换国家节点后先跑一次 `set-region`
+2. 全绿 → 选账号 A（首次会把当前登录收编为 A）或切到空槽位登录新账号（A–D 最多 4 个）
+3. 之后各账号随切随用；换国家节点后先跑一次 `set-region`
 4. 菜单栏盾牌随时可看状态、重查、切号
 
 命令行：
@@ -78,7 +78,8 @@ cd claude-switcher
 ```bash
 ~/.local/bin/claude-switch.sh check          # 静默总检
 ~/.local/bin/claude-switch.sh checkdetail    # 14 项逐项
-~/.local/bin/claude-switch.sh switch A|B     # 切换账号
+~/.local/bin/claude-switch.sh switch A|B|C|D # 切换账号（空槽位=新建并登录）
+~/.local/bin/claude-switch.sh remove B|C|D  # 移除存档（当前账号需先切走）
 ~/.local/bin/claude-switch.sh fix            # 一键修复
 ~/.local/bin/claude-switch.sh set-region     # 换地区后重锁
 ~/.local/bin/claude-switch.sh fingerprint    # 设备指纹体检
