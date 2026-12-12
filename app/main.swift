@@ -584,6 +584,45 @@ enum AccountStore {
         return (count > 0, chromiumDate(maxExp), chromiumDate(minCreated))
     }
 
+    private static let emailCacheLock = NSLock()
+    private static var emailCache: [String: (Date, String?)] = [:]
+
+    static func cachedEmail(_ dir: String, mtime: Date?) -> String? {
+        emailCacheLock.lock(); defer { emailCacheLock.unlock() }
+        if let c = emailCache[dir], let m = mtime, abs(c.0.timeIntervalSince(m)) < 1 { return c.1 }
+        let e = emailsInIndexedDB(dir).first
+        emailCache[dir] = (mtime ?? Date(), e)
+        return e
+    }
+
+    /// 从快照/在用目录的 IndexedDB 里找账号邮箱（Claude 缓存了当前账号信息）
+    static func emailsInIndexedDB(_ dir: String, deadline: TimeInterval = 2.0) -> [String] {
+        let fm = FileManager.default
+        let idx = dir + "/IndexedDB"
+        guard let en = fm.enumerator(atPath: idx) else { return [] }
+        let re = try? NSRegularExpression(pattern: "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}")
+        guard let regex = re else { return [] }
+        var counts: [String: Int] = [:]
+        let stop = Date().addingTimeInterval(deadline)
+        var scanned = 0
+        while let rel = en.nextObject() as? String {
+            if Date() > stop || scanned > 240 { break }
+            let full = idx + "/" + rel
+            guard let attrs = try? fm.attributesOfItem(atPath: full),
+                  let size = attrs[.size] as? Int, size > 0, size < 8_000_000 else { continue }
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: full)) else { continue }
+            scanned += 1
+            let text = String(decoding: data, as: UTF8.self)
+            for m in regex.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+                guard let r = Range(m.range, in: text) else { continue }
+                let e = String(text[r]).lowercased()
+                if e.contains("anthropic.com") || e.contains("example.") || e.contains("sentry") || e.contains("gserviceaccount") { continue }
+                counts[e, default: 0] += 1
+            }
+        }
+        return counts.sorted { $0.value > $1.value }.map { $0.key }
+    }
+
     static func lastSwitch(slot: String) -> Date? {
         guard let text = try? String(contentsOfFile: logPath, encoding: .utf8) else { return nil }
         let f = DateFormatter()
@@ -616,6 +655,8 @@ enum AccountStore {
         }
     }
 
+    static let liveDir = home + "/Library/Application Support/Claude"
+
     static func load(current: String, aliases: [String: String]) -> [Account] {
         let oauth = readOAuth()
         let oauthUuid = oauth?["accountUuid"] as? String
@@ -626,8 +667,12 @@ enum AccountStore {
 
         var list: [Account] = []
         for slot in slots {
-            let dir = accountsDir + "/" + slot
+            let archiveDir = accountsDir + "/" + slot
+            let isCurrent = slot == current
+            // 当前账号读「正在使用」的 DATA 目录；旧存档只在切走后才更新，读它会显示登录前的旧数据
+            let dir = isCurrent ? liveDir : archiveDir
             guard FileManager.default.fileExists(atPath: dir) else { continue }
+
             let cfg = readJSON(dir + "/config.json")
             let uuid = cfg?["lastKnownAccountUuid"] as? String
             var localSince: Date?
@@ -638,11 +683,11 @@ enum AccountStore {
             let updated = attrs?[.modificationDate] as? Date
             let size = dirSize(dir)
 
-            // 登录判据：确实建立了 OAuth 会话（tokenCacheV2），或该存档 UUID 与本机 Claude Code 登录账号一致；
-            // 只有游客/登录页 cookie 的新快照不算已登录。
-            let hasOAuth = (cfg?["oauth:tokenCacheV2"] as? String).map { !$0.isEmpty } ?? false
+            // 身份判据：UUID 与本机 Claude Code 登录账号一致 → 用 oauthAccount；
+            // 否则从该环境的 IndexedDB 缓存里取账号邮箱（Claude 会缓存登录账号信息）；都取不到才算未登录。
             let identityMatch = (uuid != nil && uuid == oauthUuid)
-            let loggedIn = identityMatch || hasOAuth
+            let cachedEmail = identityMatch ? nil : cachedEmail(dir, mtime: updated)
+            let loggedIn = identityMatch || cachedEmail != nil
             localSince = [localSince, session.created].compactMap { $0 }.min()
 
             var name = "未登录"
@@ -651,18 +696,19 @@ enum AccountStore {
             var registeredAt: Date?
             if identityMatch {
                 name = oauthName ?? "Claude 账号"
-                email = oauthEmail
+                email = oauthEmail ?? cachedEmail
                 billing = oauthBilling
                 registeredAt = oauthCreated
-            } else if loggedIn {
-                name = "身份待确认"
+            } else if let e = cachedEmail {
+                name = String(e.split(separator: "@").first ?? "Claude 账号")
+                email = e
             }
 
             list.append(Account(id: slot, slot: slot, name: name, email: email, billing: billing,
                                 uuid: uuid, registeredAt: registeredAt, localSince: localSince,
                                 sizeBytes: size, updatedAt: updated, sessionUntil: session.until,
                                 lastSwitch: lastSwitch(slot: slot),
-                                isCurrent: slot == current, isLoggedIn: loggedIn,
+                                isCurrent: isCurrent, isLoggedIn: loggedIn,
                                 alias: aliases[slot]))
         }
         return list.sorted { a, b in
