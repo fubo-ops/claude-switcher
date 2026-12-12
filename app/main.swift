@@ -434,6 +434,17 @@ final class VM: ObservableObject {
         }
     }
 
+    func setRegisteredDate(_ slot: String, from text: String) {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        guard let d = f.date(from: text.trimmingCharacters(in: .whitespaces)) else { return }
+        var meta = AccountStore.readMeta(slot) ?? [:]
+        meta["registeredAt"] = d.timeIntervalSince1970
+        AccountStore.writeMeta(slot, meta)
+        reloadAccounts()
+    }
+
     func renameAccount(_ slot: String, to name: String) {
         var d = accountAliases
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -733,8 +744,8 @@ enum AccountStore {
             } else if let e = cachedEmail {
                 name = String(e.split(separator: "@").first ?? "Claude 账号")
                 email = e
-                // 非 Claude Code 登录账号拿不到服务端注册日期，用「本机首次见到该账号」作为注册日近似
-                registeredAt = firstSeen
+                // 服务端注册日期本地拿不到；只在用户手动填写过 meta.registeredAt 后展示，绝不猜
+                registeredAt = (meta?["registeredAt"] as? Double).map { Date(timeIntervalSince1970: $0) }
             }
 
             // 持久化身份与首见时间（用于下次刷新/切走后的存档展示；不写入 accounts/ 快照结构）
@@ -771,6 +782,8 @@ struct ContentView: View {
     @State private var confirmRemove: Account?
     @State private var renameTarget: Account?
     @State private var renameText = ""
+    @State private var dateTarget: Account?
+    @State private var dateText = ""
 
     var body: some View {
         ZStack {
@@ -1128,6 +1141,7 @@ struct ContentView: View {
 
             Menu {
                 Button("重命名…") { renameTarget = a; renameText = a.alias ?? "" }
+                Button("设置注册日期…") { dateTarget = a; dateText = a.registeredAt.map { dayString($0) } ?? "" }
                 if !a.isCurrent {
                     Button("移除…", role: .destructive) { confirmRemove = a }
                 }
@@ -1261,6 +1275,9 @@ struct ContentView: View {
             .disabled(locked || vm.busy)
 
             textAction("重命名") { renameTarget = a; renameText = a.alias ?? "" }
+            if !a.isLoggedIn || a.registeredAt == nil {
+                textAction("注册日…") { dateTarget = a; dateText = a.registeredAt.map { dayString($0) } ?? "" }
+            }
             if a.isCurrent {
                 Text("移除…").font(.system(size: 11)).foregroundColor(.white.opacity(0.2))
                     .help("当前账号不能直接移除：需先切到其他账号")
